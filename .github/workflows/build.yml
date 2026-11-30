@@ -3,7 +3,6 @@ name: build
 on:
   push:
     branches: [master]
-  pull_request:
 
 permissions:
   contents: write
@@ -23,7 +22,7 @@ jobs:
       - name: Publish
         run: |
           mkdir dist
-          for rid in win-x64 win-arm64 linux-x64 linux-arm64 osx-x64 osx-arm64; do
+          for rid in win-x64 linux-x64 linux-arm64 osx-arm64; do
             dotnet publish src/arpscan/arpscan.csproj -c Release -r $rid --self-contained \
               -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true -p:DebugType=none \
               -p:Version=$VERSION -o publish/$rid
@@ -35,7 +34,6 @@ jobs:
           done
 
       - name: Release
-        if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create v$VERSION dist/* --target $GITHUB_SHA --title v$VERSION --generate-notes
+        run: gh release create v$VERSION dist/* --target $GITHUB_SHA --title v$VERSION
