@@ -1,0 +1,41 @@
+name: build
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      VERSION: 2.0.${{ github.run_number }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Publish
+        run: |
+          mkdir dist
+          for rid in win-x64 win-arm64 linux-x64 linux-arm64 osx-x64 osx-arm64; do
+            dotnet publish src/arpscan/arpscan.csproj -c Release -r $rid --self-contained \
+              -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true -p:DebugType=none \
+              -p:Version=$VERSION -o publish/$rid
+            if [[ $rid == win-* ]]; then
+              (cd publish/$rid && zip -q ../../dist/arpscan-$rid.zip arpscan.exe)
+            else
+              tar -czf dist/arpscan-$rid.tar.gz -C publish/$rid arpscan
+            fi
+          done
+
+      - name: Release
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create v$VERSION dist/* --target $GITHUB_SHA --title v$VERSION --generate-notes
