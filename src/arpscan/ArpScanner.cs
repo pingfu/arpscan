@@ -9,15 +9,42 @@ using System.Text.RegularExpressions;
 
 namespace arpscan;
 
-public static partial class ArpScanner
+public sealed partial class ArpScanner
 {
     /// <summary>
-    /// Scans every host address in the target network.
+    /// Windows: simultaneous SendARP() calls. Linux / macOS: addresses probed per second, which
+    /// has to stay low enough not to overflow the kernel's neighbour table (1024 entries on Linux).
+    /// </summary>
+    public static int DefaultConcurrency => OperatingSystem.IsWindows() ? 512 : 128;
+
+    private readonly int _concurrency;
+
+    // Windows: a budget of in-flight probes, shared by every network being scanned
+    private readonly SemaphoreSlim _probes;
+
+    // Linux / macOS: the neighbour table is shared, so only one network gets to fill it at a time
+    private readonly SemaphoreSlim _neighbourTable = new(1);
+
+    public ArpScanner(int concurrency)
+    {
+        _concurrency = concurrency;
+        _probes = new SemaphoreSlim(concurrency);
+
+        if (OperatingSystem.IsWindows())
+        {
+            // the work is all blocking waits, so don't make the thread pool ramp up slowly
+            ThreadPool.GetMinThreads(out var workers, out var io);
+            ThreadPool.SetMinThreads(Math.Max(workers, concurrency + 64), io);
+        }
+    }
+
+    /// <summary>
+    /// Scans every host address in the target network. Safe to call for several networks at once.
     /// </summary>
     /// <param name="target">Network to scan.</param>
     /// <param name="found">Called (possibly concurrently) for each host which answers.</param>
     /// <param name="advance">Called (possibly concurrently) with the number of addresses just completed.</param>
-    public static void Scan(ScanTarget target, Action<IPAddress, PhysicalAddress> found, Action<int> advance)
+    public async Task ScanAsync(ScanTarget target, Action<IPAddress, PhysicalAddress> found, Action<int> advance)
     {
         var self = target.Subnet.Address;
         var hosts = target.Subnet.Hosts.Where(h => !h.Equals(self)).ToList();
@@ -31,11 +58,11 @@ public static partial class ArpScanner
 
         if (OperatingSystem.IsWindows())
         {
-            ScanWindows(self, hosts, found, advance);
+            await ScanWindowsAsync(self, hosts, found, advance).ConfigureAwait(false);
         }
         else
         {
-            ScanUnix(target, hosts, found, advance);
+            await ScanUnixAsync(target, hosts, found, advance).ConfigureAwait(false);
         }
     }
 
@@ -44,28 +71,36 @@ public static partial class ArpScanner
     // ---------------------------------------------------------------------------------------------
 
     [SupportedOSPlatform("windows")]
-    private static void ScanWindows(IPAddress source, List<IPAddress> hosts, Action<IPAddress, PhysicalAddress> found, Action<int> advance)
+    private Task ScanWindowsAsync(IPAddress source, List<IPAddress> hosts, Action<IPAddress, PhysicalAddress> found, Action<int> advance)
     {
-        var concurrency = int.Parse(Environment.GetEnvironmentVariable("ARPSCAN_C") ?? "128");
-
-        // the work is all blocking waits, so don't make the thread pool ramp up slowly
-        ThreadPool.GetMinThreads(out var workers, out var io);
-        ThreadPool.SetMinThreads(Math.Max(workers, concurrency), io);
-
         var sourceAddress = BitConverter.ToUInt32(source.GetAddressBytes(), 0);
 
-        Parallel.ForEach(hosts, new ParallelOptions { MaxDegreeOfParallelism = concurrency }, host =>
+        return Task.WhenAll(hosts.Select(Probe));
+
+        async Task Probe(IPAddress host)
+        {
+            await _probes.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                var mac = await Task.Run(() => Resolve(host)).ConfigureAwait(false);
+                if (mac != null) found(host, mac);
+            }
+            finally
+            {
+                _probes.Release();
+                advance(1);
+            }
+        }
+
+        PhysicalAddress? Resolve(IPAddress host)
         {
             var mac = new byte[6];
             var length = mac.Length;
 
-            if (SendArp(BitConverter.ToUInt32(host.GetAddressBytes(), 0), sourceAddress, mac, ref length) == 0 && length == mac.Length)
-            {
-                found(host, new PhysicalAddress(mac));
-            }
+            var result = SendArp(BitConverter.ToUInt32(host.GetAddressBytes(), 0), sourceAddress, mac, ref length);
 
-            advance(1);
-        });
+            return result == 0 && length == mac.Length ? new PhysicalAddress(mac) : null;
+        }
     }
 
     [DllImport("iphlpapi.dll", EntryPoint = "SendARP")]
@@ -77,41 +112,47 @@ public static partial class ArpScanner
     // neighbour table.
     // ---------------------------------------------------------------------------------------------
 
-    private static void ScanUnix(ScanTarget target, List<IPAddress> hosts, Action<IPAddress, PhysicalAddress> found, Action<int> advance)
+    private async Task ScanUnixAsync(ScanTarget target, List<IPAddress> hosts, Action<IPAddress, PhysicalAddress> found, Action<int> advance)
     {
-        // small batches keep us well inside the kernel's neighbour table limits (1024 on Linux)
-        const int batchSize = 128;
         var settle = TimeSpan.FromSeconds(1);
 
         var seen = new HashSet<IPAddress>();
         var payload = new byte[1];
 
-        using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
-        socket.Bind(new IPEndPoint(target.Subnet.Address, 0));
-
-        foreach (var batch in hosts.Chunk(batchSize))
+        await _neighbourTable.WaitAsync().ConfigureAwait(false);
+        try
         {
-            foreach (var host in batch)
+            using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+            socket.Bind(new IPEndPoint(target.Subnet.Address, 0));
+
+            foreach (var batch in hosts.Chunk(_concurrency))
             {
-                try
+                foreach (var host in batch)
                 {
-                    // discard port
-                    socket.SendTo(payload, new IPEndPoint(host, 9));
+                    try
+                    {
+                        // discard port
+                        socket.SendTo(payload, new IPEndPoint(host, 9));
+                    }
+                    catch (SocketException)
+                    {
+                        // e.g. host unreachable from a previous failed resolution, carry on
+                    }
                 }
-                catch (SocketException)
-                {
-                    // e.g. host unreachable from a previous failed resolution, carry on
-                }
+
+                await Task.Delay(settle).ConfigureAwait(false);
+                Report();
+                advance(batch.Length);
             }
 
-            Thread.Sleep(settle);
+            // one more look for slow responders (sleepy wifi devices)
+            await Task.Delay(settle).ConfigureAwait(false);
             Report();
-            advance(batch.Length);
         }
-
-        // one more look for slow responders (sleepy wifi devices)
-        Thread.Sleep(settle);
-        Report();
+        finally
+        {
+            _neighbourTable.Release();
+        }
 
         void Report()
         {

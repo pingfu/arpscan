@@ -1,18 +1,24 @@
-﻿using System.Net;
+﻿using System.Collections.Concurrent;
+using System.Net;
 using System.Net.NetworkInformation;
+using System.Threading.Channels;
 using Spectre.Console;
 
 namespace arpscan;
 
 public static class Program
 {
-    public static int Main(string[] args)
+    public static async Task<int> Main(string[] args)
     {
         var all = false;
         var noPrompt = false;
+        var concurrency = ArpScanner.DefaultConcurrency;
+        var ports = new SortedSet<int>(PortScanner.DefaultPorts);
 
-        foreach (var arg in args)
+        for (var i = 0; i < args.Length; i++)
         {
+            var arg = args[i];
+
             switch (arg)
             {
                 case "-a" or "--all":
@@ -21,10 +27,20 @@ public static class Program
                 case "-d" or "--default":
                     noPrompt = true;
                     break;
+                case "-c" or "--concurrency":
+                    if (++i >= args.Length || !int.TryParse(args[i], out concurrency) || concurrency is < 1 or > 8192)
+                    {
+                        AnsiConsole.MarkupLine("[red]--concurrency needs a number between 1 and 8192.[/]");
+                        return 1;
+                    }
+                    break;
                 case "-h" or "--help" or "-?" or "/?":
                     PrintUsage();
                     return 0;
                 default:
+                    // anything else is a port, a port range, or a comma separated list of them
+                    if (PortScanner.TryParse(arg, ports)) break;
+
                     AnsiConsole.MarkupLineInterpolated($"[red]Unknown option:[/] {arg}");
                     PrintUsage();
                     return 1;
@@ -48,9 +64,22 @@ public static class Program
             return 1;
         }
 
-        foreach (var target in selected)
+        // every network is scanned at once in the background, and reported one after another
+        var scanner = new ArpScanner(concurrency);
+        var portScanner = new PortScanner(ports);
+        var scans = selected.Select(target => new Scan(target, scanner, portScanner)).ToList();
+
+        try
         {
-            Scan(target);
+            foreach (var scan in scans)
+            {
+                await Report(scan);
+            }
+        }
+        catch (Exception e) when (e is PlatformNotSupportedException or IOException or System.Net.Sockets.SocketException)
+        {
+            AnsiConsole.MarkupLineInterpolated($"[red]Scan failed:[/] {e.Message}");
+            return 1;
         }
 
         return 0;
@@ -100,14 +129,16 @@ public static class Program
         return AnsiConsole.Prompt(prompt);
     }
 
-    private static void Scan(ScanTarget target)
+    /// <summary>
+    /// Prints the hosts found by a scan as they arrive, until the scan is finished.
+    /// </summary>
+    private static async Task Report(Scan scan)
     {
-        var subnet = target.Subnet;
+        var subnet = scan.Target.Subnet;
         var count = 0;
-        var consoleLock = new Lock();
 
         AnsiConsole.WriteLine();
-        AnsiConsole.MarkupLineInterpolated($"Interface  . . . . . . : [bold]{target.Interface.Name}[/]");
+        AnsiConsole.MarkupLineInterpolated($"Interface  . . . . . . : [bold]{scan.Target.Interface.Name}[/]");
         AnsiConsole.MarkupLineInterpolated($"Address  . . . . . . . : {subnet.Address}/{subnet.Mask}");
         AnsiConsole.MarkupLineInterpolated($"Network Address  . . . : {subnet.NetworkAddress}");
         AnsiConsole.MarkupLineInterpolated($"Broadcast Address  . . : {subnet.BroadcastAddress}");
@@ -115,50 +146,128 @@ public static class Program
         AnsiConsole.MarkupLineInterpolated($"Size . . . . . . . . . : {subnet.HostCount} addresses");
         AnsiConsole.WriteLine();
 
-        AnsiConsole.Progress()
+        await AnsiConsole.Progress()
             .AutoClear(true)
             .Columns(new TaskDescriptionColumn(), new ProgressBarColumn(), new PercentageColumn(), new RemainingTimeColumn(), new SpinnerColumn())
-            .Start(context =>
+            .StartAsync(async context =>
             {
                 var progress = context.AddTask("Scanning", maxValue: subnet.HostCount);
+                var reader = scan.Hosts.Reader;
+                var available = reader.WaitToReadAsync().AsTask();
 
-                ArpScanner.Scan(target, Found, n => progress.Increment(n));
+                while (true)
+                {
+                    progress.Value = scan.Completed;
+
+                    // wake up regularly to keep the progress bar moving
+                    if (await Task.WhenAny(available, Task.Delay(100)) != available) continue;
+                    if (!await available) break;
+
+                    while (reader.TryRead(out var host))
+                    {
+                        count++;
+                        Print(host, subnet);
+                    }
+
+                    available = reader.WaitToReadAsync().AsTask();
+                }
             });
 
         AnsiConsole.WriteLine();
         AnsiConsole.MarkupLineInterpolated($"[grey]{count} of {subnet.HostCount} addresses responded.[/]");
-
-        void Found(IPAddress address, PhysicalAddress mac)
-        {
-            var self = address.Equals(subnet.Address) ? " [grey](this machine)[/]" : "";
-
-            // prevent output from concurrent callbacks overlapping
-            lock (consoleLock)
-            {
-                count++;
-                AnsiConsole.MarkupLine($"  [green]{address,-15}[/] [[{FormatMac(mac)}]]{self}");
-            }
-        }
     }
 
-    private static string FormatMac(PhysicalAddress mac)
+    private static void Print(Host host, Subnet subnet)
     {
-        var bytes = mac.GetAddressBytes();
-        return bytes.Length == 0 ? "unknown" : BitConverter.ToString(bytes);
+        var bytes = host.Mac.GetAddressBytes();
+        var mac = bytes.Length == 0 ? "unknown" : BitConverter.ToString(bytes);
+
+        var vendor = host.Vendor.Length > 24 ? host.Vendor[..23] + "…" : host.Vendor;
+        var name = host.Name ?? "";
+        var ports = string.Join(",", host.Ports);
+        var self = host.Address.Equals(subnet.Address) ? " [grey](this machine)[/]" : "";
+
+        var line = $"  [green]{host.Address,-15}[/] [[{mac,-17}]]  {Markup.Escape(vendor.PadRight(24))}  [blue]{ports,-10}[/]  {Markup.Escape(name)}{self}";
+
+        AnsiConsole.MarkupLine(line.TrimEnd());
     }
 
     private static void PrintUsage()
     {
-        AnsiConsole.WriteLine("""
-            Usage: arpscan [options]
+        AnsiConsole.WriteLine($"""
+            Usage: arpscan [options] [ports]
 
-            Finds hosts on the local network by resolving every address with ARP.
+            Finds hosts on the local network by resolving every address with ARP, then
+            looks up each one's vendor, hostname and open TCP ports.
             With no options, prompts for which networks to scan.
 
             Options:
-              -d, --default   Don't prompt, scan the network which owns the default route
-              -a, --all       Don't prompt, scan every eligible network
-              -h, --help      Show this help
+              -d, --default         Don't prompt, scan the network which owns the default route
+              -a, --all             Don't prompt, scan every eligible network
+              -c, --concurrency N   Simultaneous ARP probes (default {ArpScanner.DefaultConcurrency})
+              -h, --help            Show this help
+
+            Ports:
+              {string.Join(", ", PortScanner.DefaultPorts)} are always checked. Add more as ports, ranges or lists:
+                arpscan 8080 5000-5010 3389,5900
             """);
+    }
+
+    private sealed record Host(IPAddress Address, PhysicalAddress Mac, string Vendor, string? Name, IReadOnlyList<int> Ports);
+
+    /// <summary>
+    /// A scan of one network, running in the background from the moment it's created.
+    /// </summary>
+    private sealed class Scan
+    {
+        private readonly PortScanner _portScanner;
+        private int _completed;
+
+        public Scan(ScanTarget target, ArpScanner scanner, PortScanner portScanner)
+        {
+            Target = target;
+            _portScanner = portScanner;
+
+            _ = Task.Run(() => Run(scanner));
+        }
+
+        public ScanTarget Target { get; }
+
+        /// <summary>
+        /// Hosts which answered, once their details have been looked up. Completes when the scan does.
+        /// </summary>
+        public Channel<Host> Hosts { get; } = Channel.CreateUnbounded<Host>();
+
+        /// <summary>
+        /// Number of addresses probed so far.
+        /// </summary>
+        public int Completed => Volatile.Read(ref _completed);
+
+        private async Task Run(ArpScanner scanner)
+        {
+            var lookups = new ConcurrentBag<Task>();
+
+            try
+            {
+                await scanner.ScanAsync(Target, (address, mac) => lookups.Add(Describe(address, mac)), n => Interlocked.Add(ref _completed, n));
+                await Task.WhenAll(lookups);
+
+                Hosts.Writer.Complete();
+            }
+            catch (Exception e)
+            {
+                Hosts.Writer.Complete(e);
+            }
+        }
+
+        private async Task Describe(IPAddress address, PhysicalAddress mac)
+        {
+            var isSelf = address.Equals(Target.Subnet.Address);
+
+            var name = isSelf ? Task.FromResult<string?>(Dns.GetHostName()) : HostnameResolver.ResolveAsync(address);
+            var ports = _portScanner.ScanAsync(address);
+
+            await Hosts.Writer.WriteAsync(new Host(address, mac, Oui.Lookup(mac), await name, await ports));
+        }
     }
 }
